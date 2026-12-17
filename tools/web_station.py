@@ -8,7 +8,6 @@ Benutzung:
     .venv/bin/python tools/web_station.py --demo             # simulierter Flug (ohne Hardware)
     .venv/bin/python tools/web_station.py --replay data/flug_....csv --speed 5
     .venv/bin/python tools/web_station.py --lan              # auch fuer Handys im selben WLAN
-    .venv/bin/python tools/web_station.py --pong             # Ping-Pong-Test (Teensy: PONG_ENABLED 1)
 
 Dann im Browser http://localhost:8080 oeffnen. Ctrl+C beendet.
 
@@ -29,9 +28,92 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import serial
+from serial.tools import list_ports
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ground_station import DATA_DIR, FIELDS, VALUE_KEYS, find_port, parse_line, to_float  # noqa: E402
+VALUE_KEYS = ["temp_c", "druck_hpa", "feuchte", "hoehe_m", "lat", "lon", "gps_hoehe_m", "sats", "freq_hz"]
+FIELDS = ["empfangen", "zaehler", "ms"] + VALUE_KEYS
+WAVESHARE_VID = 0x1A86  # WCH CH343 auf dem Waveshare-Stick
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data")
+
+
+CONFIG_H = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "include", "config.h")
+
+
+def config_sf():
+    """LORA_SF aus include/config.h (damit Stick und Teensy immer zusammenpassen)."""
+    try:
+        with open(CONFIG_H) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3 and parts[0] == "#define" and parts[1] == "LORA_SF":
+                    return int(parts[2])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _at(ser, cmd, wait=0.8):
+    ser.write((cmd + "\r\n").encode())
+    end, out = time.time() + wait, b""
+    while time.time() < end:
+        out += ser.read(256)
+    return out.decode(errors="replace")
+
+
+def configure_stick(ser, sf, log=print):
+    """Stellt den Spreading Factor des Waveshare-Sticks per AT-Befehl ein.
+    '+++' schaltet zwischen Daten- und AT-Modus hin und her, deshalb erst pruefen,
+    in welchem Modus der Stick ist. Gibt True zurueck, wenn der Stick danach auf sf steht."""
+    ser.reset_input_buffer()
+    r = _at(ser, "AT+SF?")
+    if "+SF=" not in r:               # Datenmodus (die Zeile ging als Funkpaket raus) -> in AT-Modus
+        _at(ser, "+++")
+        r = _at(ser, "AT+SF?")
+    if "+SF=" not in r:
+        log(f"Stick antwortet nicht auf AT-Befehle, SF unverändert ({r.strip()!r})")
+        return False
+    current = int(r.split("+SF=")[1].split()[0])
+    if current != sf:
+        _at(ser, f"AT+SF={sf}")
+        r = _at(ser, "AT+SF?")
+        current = int(r.split("+SF=")[1].split()[0]) if "+SF=" in r else None
+    _at(ser, "AT+EXIT", 1.0)
+    ser.reset_input_buffer()
+    if current == sf:
+        log(f"Stick auf SF{sf} eingestellt (wie LORA_SF in config.h)")
+        return True
+    log(f"Stick: SF{sf} konnte nicht gesetzt werden (steht auf {current})")
+    return False
+
+
+def to_float(s):
+    try:
+        return float(s) if s.strip() else math.nan
+    except ValueError:
+        return math.nan
+
+
+def in_range(v, lo, hi):
+    return math.isnan(v) or lo <= v <= hi
+
+
+def parse_line(line):
+    """'12,24000,21.53,983.84,,12.4,53.143210,8.214560,15.2,7,440.5' -> dict,
+    oder None bei ungueltiger Zeile. Das alte 6-Felder-Format wird auch akzeptiert."""
+    parts = line.strip().split(",")
+    if len(parts) not in (6, 11) or not parts[0].isdigit() or not parts[1].isdigit():
+        return None
+    parts += [""] * (11 - len(parts))
+    rec = {"zaehler": int(parts[0]), "ms": int(parts[1])}
+    rec.update({k: to_float(v) for k, v in zip(VALUE_KEYS, parts[2:])})
+    # Plausibilitaetscheck gegen beschaedigte/zusammengeklebte Zeilen
+    checks = [("temp_c", -40, 85), ("druck_hpa", 300, 1100), ("feuchte", 0, 100),
+              ("hoehe_m", -1000, 40000), ("lat", -90, 90), ("lon", -180, 180),
+              ("gps_hoehe_m", -1000, 50000), ("sats", 0, 60), ("freq_hz", 0, 30000)]
+    if not all(in_range(rec[k], lo, hi) for k, lo, hi in checks):
+        return None
+    return rec
+
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 MAX_LOG = 300
@@ -52,11 +134,14 @@ class Station:
         self.lost = 0
         self.rejected = 0
         self.restarts = 0
-        self.pongs = 0
-        self.pong = False                 # Ping-Pong-Test (--pong), Teensy: PONG_ENABLED 1
+        self.sf = None                    # Spreading Factor, auf den der Stick gestellt wird
         self.last_counter = None
         self.started = time.time()
         self.qnh = {"state": "idle", "hpa": None, "tries": 0, "msg": ""}
+        # Bergungspiepser: "on" = gewuenscht, "teensy" = vom Teensy bestaetigt (None = unbekannt)
+        self.beep = {"state": "idle", "on": None, "teensy": None, "tries": 0, "msg": ""}
+        self.beep_job = 0                 # nur der neueste Piepser-Auftrag sendet
+        self.rx_event = threading.Event() # gesetzt bei jedem Datenpaket (= Teensy hoert gerade zu)
         self.csv_path = csv_path
         self.clients = []                 # Queues der verbundenen Browser (SSE)
         self.sender = None                # Funktion zum Senden an den Stick
@@ -115,8 +200,8 @@ class Station:
             return {
                 "mode": self.mode, "source": self.source, "connected": self.connected,
                 "received": self.received, "lost": self.lost, "rejected": self.rejected,
-                "restarts": self.restarts, "pongs": self.pongs, "last_rx": last_t, "now": time.time(),
-                "started": self.started, "qnh": dict(self.qnh),
+                "restarts": self.restarts, "last_rx": last_t, "now": time.time(),
+                "started": self.started, "qnh": dict(self.qnh), "beep": dict(self.beep),
                 "csv": os.path.basename(self.csv_path) if self.csv_path else None,
                 "can_send": self.sender is not None,
             }
@@ -158,40 +243,68 @@ def handle_line(st, line, writer=None):
             st.qnh.update(state="ok", msg=f"Teensy bestätigt {hpa} hPa")
         st.add_log("ack", line)
         return
+    if line.startswith("ACK,BEEP,"):
+        on = line.split(",")[2].strip() == "1"
+        with st.lock:
+            st.beep["teensy"] = on
+            if st.beep["on"] == on:
+                st.beep.update(state="ok", msg=f"Teensy: Piepser {'an' if on else 'aus'}")
+        st.add_log("ack", line)
+        return
+    if line.startswith("ACK,"):
+        st.add_log("ack", line)
+        return
     rec = parse_line(line)
     if rec is None:
         with st.lock:
             st.rejected += 1
         st.add_log("bad", line)
         return
-    # Ping-Pong-Test (--pong): jedes Datenpaket sofort mit "PONG,<zaehler>" beantworten,
-    # sonst schaltet der Teensy seinen Buzzer ein.
-    sender = st.sender
-    if st.pong and sender is not None and rec.get("zaehler") is not None:
-        try:
-            sender(f"PONG,{rec['zaehler']}\r\n")
-            with st.lock:
-                st.pongs += 1
-        except (serial.SerialException, OSError) as e:
-            st.add_log("err", f"PONG nicht gesendet: {e}")
     ts = time.time()
     if writer:
         writer.write(rec, ts)
     st.add_record(rec, ts)
     st.add_log("rx", line)
+    st.rx_event.set()
 
 
-def run_serial(st, port, baud, stop):
+def find_stick():
+    """Waveshare-Stick an seiner USB-Kennung finden (nicht irgendein USB-Geraet, z. B. den Teensy)."""
+    for p in list_ports.comports():
+        if p.vid == WAVESHARE_VID:
+            return p.device
+    return None
+
+
+def run_serial(st, port, baud, stop, auto=False):
     writer = CsvWriter()
     st.csv_path = writer.path
     while not stop.is_set():
+        if port is None:                      # beim Start kein Stick da: warten, bis er auftaucht
+            port = find_stick()
+            if port is None:
+                st.connected = False
+                st.add_log("err", "Waveshare-Stick nicht gefunden – eingesteckt? Neuer Versuch in 3 s")
+                stop.wait(3)
+                continue
+            st.add_log("info", f"Stick gefunden: {port}")
         try:
             ser = serial.Serial(port, baud, timeout=0.2)
         except serial.SerialException as e:
             st.connected = False
+            new = find_stick() if auto else None
+            if new and new != port:
+                st.add_log("info", f"Stick unter neuem Port gefunden: {new}")
+                port = new
+                continue
             st.add_log("err", f"Port {port} nicht verfügbar: {e} – neuer Versuch in 3 s")
             stop.wait(3)
             continue
+        if st.sf:
+            try:
+                configure_stick(ser, st.sf, lambda m: st.add_log("info", m))
+            except (serial.SerialException, OSError) as e:
+                st.add_log("err", f"Stick-Einstellung fehlgeschlagen: {e}")
         st.connected = True
         st.source = port
         lock = threading.Lock()
@@ -201,12 +314,12 @@ def run_serial(st, port, baud, stop):
                 ser.write(text.encode())
         st.sender = send
         st.add_log("info", f"Verbunden mit {port} @ {baud} Baud, speichere nach {writer.path}")
-        # vom Stick gepufferte Alt-Pakete verwerfen
-        end = time.time() + 1.0
-        while time.time() < end:
-            ser.read(4096)
         buf = b""
         try:
+            # vom Stick gepufferte Alt-Pakete verwerfen
+            end = time.time() + 1.0
+            while time.time() < end:
+                ser.read(4096)
             while not stop.is_set():
                 buf += ser.read(256)
                 while b"\n" in buf:
@@ -296,7 +409,28 @@ def run_demo(st, stop):
                                   for v in [rec["zaehler"], rec["ms"]] + [rec[k] for k in VALUE_KEYS]))
 
 
-def qnh_worker(st, hpa, stop, tries=8, every=6.0):  # SF12: ~1,2 s Sendezeit je Befehl
+def wait_rx_window(st, stop, timeout=2.5):
+    """Bis kurz nach dem naechsten Datenpaket warten. Der Teensy hoert nur direkt nach seinem eigenen
+    Paket auf Befehle; wer stur im festen Takt sendet, trifft bei 1 Paket/s immer dieselbe Stelle
+    und kann so jedes Mal in die Sendezeit des Teensy fallen."""
+    st.rx_event.clear()
+    end = time.time() + timeout
+    while not stop.is_set() and time.time() < end:
+        if st.rx_event.wait(0.1):
+            return True
+    return False
+
+
+def wait_for(cond, stop, timeout):
+    end = time.time() + timeout
+    while not stop.is_set() and time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def qnh_worker(st, hpa, stop, tries=8, every=2.5):
     with st.lock:
         st.qnh.update(state="sending", hpa=hpa, tries=0, msg="")
     for i in range(1, tries + 1):
@@ -309,13 +443,48 @@ def qnh_worker(st, hpa, stop, tries=8, every=6.0):  # SF12: ~1,2 s Sendezeit je 
             with st.lock:
                 st.qnh.update(state="error", msg="Stick nicht verbunden")
             return
+        wait_rx_window(st, stop)
         sender(f"QNH={hpa:.2f}\r\n")
         st.add_log("tx", f"QNH={hpa:.2f} (Versuch {i})")
-        if stop.wait(every):
+        wait_for(lambda: st.qnh["state"] == "ok" and st.qnh["hpa"] == hpa, stop, every)
+        if stop.is_set():
             return
     with st.lock:
         if st.qnh["state"] != "ok":
             st.qnh.update(state="error", msg=f"keine Bestätigung nach {tries} Versuchen")
+
+
+def beep_worker(st, on, stop, tries=10, every=2.5):
+    """Bergungspiepser per Funk schalten; wiederholen, bis der Teensy mit ACK,BEEP bestaetigt.
+    Gesendet wird jeweils direkt nach einem Datenpaket (siehe wait_rx_window)."""
+    with st.lock:
+        st.beep_job += 1
+        job = st.beep_job
+        st.beep.update(state="sending", on=on, tries=0, msg="")
+    for i in range(1, tries + 1):
+        with st.lock:
+            if st.beep_job != job:           # neuer Auftrag (erneut geklickt): dieser ist veraltet
+                return
+            if st.beep["state"] == "ok":
+                return
+            sender = st.sender
+            st.beep["tries"] = i
+        if sender is None:
+            with st.lock:
+                st.beep.update(state="error", msg="Stick nicht verbunden")
+            return
+        cmd = f"BEEP={1 if on else 0}"
+        wait_rx_window(st, stop)
+        if st.beep_job != job:
+            return
+        sender(cmd + "\r\n")
+        st.add_log("tx", f"{cmd} (Versuch {i})")
+        wait_for(lambda: st.beep_job != job or st.beep["state"] == "ok", stop, every)
+        if stop.is_set():
+            return
+    with st.lock:
+        if st.beep_job == job and st.beep["state"] != "ok":
+            st.beep.update(state="error", msg=f"keine Bestätigung nach {tries} Versuchen")
 
 
 # ---------------------------------------------------------------------------
@@ -366,6 +535,8 @@ def make_handler(st, stop):
             self.wfile.write(body)
 
         def do_POST(self):
+            if self.path == "/api/beep":
+                return self.post_beep()
             if self.path != "/api/qnh":
                 self.send_error(404)
                 return
@@ -379,6 +550,19 @@ def make_handler(st, stop):
             if st.sender is None:
                 return self.send_json({"error": "Stick nicht verbunden (Demo/Wiedergabe?)"}, 409)
             threading.Thread(target=qnh_worker, args=(st, hpa, stop), daemon=True).start()
+            self.send_json({"ok": True})
+
+        def post_beep(self):
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                on = json.loads(self.rfile.read(length) or b"{}").get("on")
+            except (ValueError, json.JSONDecodeError):
+                on = None
+            if not isinstance(on, bool):
+                return self.send_json({"error": "on (true/false) fehlt"}, 400)
+            if st.sender is None:
+                return self.send_json({"error": "Stick nicht verbunden (Demo/Wiedergabe?)"}, 409)
+            threading.Thread(target=beep_worker, args=(st, on, stop), daemon=True).start()
             self.send_json({"ok": True})
 
         def download(self):
@@ -422,6 +606,15 @@ def make_handler(st, stop):
     return Handler
 
 
+class QuietServer(ThreadingHTTPServer):
+    """Wie ThreadingHTTPServer, aber ohne Traceback, wenn der Browser eine
+    Verbindung schliesst (Seite neu geladen, Tab zu) - das ist harmlos."""
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def lan_ip():
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -441,8 +634,8 @@ def main():
     ap.add_argument("--lan", action="store_true", help="auch im lokalen Netz erreichbar machen (Handy/Tablet)")
     ap.add_argument("--demo", action="store_true", help="simulierter Flug ohne Hardware")
     ap.add_argument("--replay", help="CSV (Bodenstation oder SD-Karte) abspielen")
-    ap.add_argument("--pong", action="store_true",
-                    help="Ping-Pong-Test: jedes Paket mit PONG beantworten (Teensy: PONG_ENABLED 1)")
+    ap.add_argument("--sf", type=int, choices=range(7, 13),
+                    help="Spreading Factor für den Stick (Standard: LORA_SF aus include/config.h)")
     ap.add_argument("--speed", type=float, default=1.0, help="Wiedergabe-Geschwindigkeit")
     args = ap.parse_args()
 
@@ -454,18 +647,19 @@ def main():
         st = Station("replay")
         worker = threading.Thread(target=run_replay, args=(st, args.replay, args.speed, stop), daemon=True)
     else:
-        port = args.port or find_port()
+        port = args.port or find_stick()
         if not port:
-            sys.exit("Waveshare-Stick nicht gefunden. Eingesteckt? Mit -p den Port angeben "
-                     "oder --demo zum Ausprobieren.")
+            print("Waveshare-Stick nicht gefunden – warte, bis er eingesteckt wird "
+                  "(oder mit -p den Port angeben, --demo zum Ausprobieren).")
         st = Station("serial")
         st.source = port
-        st.pong = args.pong
-        worker = threading.Thread(target=run_serial, args=(st, port, args.baud, stop), daemon=True)
+        st.sf = args.sf or config_sf()
+        worker = threading.Thread(target=run_serial, args=(st, port, args.baud, stop, not args.port),
+                                  daemon=True)
 
     host = "0.0.0.0" if args.lan else "127.0.0.1"
     try:
-        server = ThreadingHTTPServer((host, args.http_port), make_handler(st, stop))
+        server = QuietServer((host, args.http_port), make_handler(st, stop))
     except OSError as e:
         sys.exit(f"Port {args.http_port} belegt ({e}). Anderen Port mit --http-port wählen.")
     server.daemon_threads = True

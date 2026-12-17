@@ -89,6 +89,7 @@ button.small { padding: 2px 8px; font-size: 12px; }
 .qnh-state.ok { color: var(--c-green); }
 .qnh-state.error { color: var(--c-red); }
 .qnh-state.sending { color: var(--c-yellow); }
+#beepBtn.alarm { background: var(--c-red); border-color: var(--c-red); color: #fff; font-weight: 600; }
 
 /* ---------- Kennzahlen ---------- */
 .tiles {

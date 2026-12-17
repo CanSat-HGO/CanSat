@@ -5,8 +5,8 @@ const COLORS = {
   green: "#3fb950", orange: "#f0883e", blue: "#58a6ff", red: "#f85149",
   purple: "#bc8cff", yellow: "#d29922", cyan: "#39c5cf",
 };
-const STALE_S = 8;     // ab hier gilt die Verbindung als "verzögert" (Teensy sendet alle 5 s)
-const LOST_S = 20;     // ab hier als "verloren"
+const STALE_S = 4;     // ab hier gilt die Verbindung als "verzögert" (Teensy sendet jede Sekunde)
+const LOST_S = 10;     // ab hier als "verloren"
 
 const state = {
   records: [],
@@ -461,6 +461,20 @@ function renderStatus() {
   $("qnhForm").querySelector("button").disabled = !s.can_send;
   $("qnhForm").title = s.can_send ? "Relativer Luftdruck (NHN) vom Wetterbericht – wird per Funk an den Teensy geschickt"
                                   : "Nur im Live-Betrieb mit verbundenem Stick möglich";
+
+  // Bergungspiepser: Knopf schaltet um; Anzeige zeigt, was der Teensy bestaetigt hat
+  const b = s.beep || {};
+  const want = b.state === "sending" || b.state === "error" ? b.on : b.teensy;
+  const bs = $("beepState");
+  bs.className = `qnh-state ${b.state || ""}`;
+  bs.textContent = b.state === "sending" ? `sende ${b.on ? "an" : "aus"}… (${b.tries})` : b.msg || "";
+  const btn = $("beepBtn");
+  btn.dataset.on = want ? "1" : "0";
+  btn.textContent = want ? "🔇 Piepser aus" : "🔊 Piepser an";
+  btn.classList.toggle("alarm", !!b.teensy);
+  btn.disabled = !s.can_send;
+  $("beepBox").title = s.can_send ? "Bergungspiepser im CanSat per Funk ein- oder ausschalten"
+                                  : "Nur im Live-Betrieb mit verbundenem Stick möglich";
 }
 
 // ---------------------------------------------------------------------------
@@ -563,6 +577,13 @@ $("qnhForm").addEventListener("submit", async (e) => {
   if (!(hpa >= 900 && hpa <= 1100)) { qs.className = "qnh-state error"; qs.textContent = "900–1100 hPa"; return; }
   const res = await fetch("/api/qnh", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hpa }) });
   if (!res.ok) { qs.className = "qnh-state error"; qs.textContent = (await res.json()).error || "Fehler"; }
+});
+
+$("beepBtn").addEventListener("click", async () => {
+  const on = $("beepBtn").dataset.on !== "1";
+  const bs = $("beepState");
+  const res = await fetch("/api/beep", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ on }) });
+  if (!res.ok) { bs.className = "qnh-state error"; bs.textContent = (await res.json()).error || "Fehler"; }
 });
 
 $("zeroBtn").addEventListener("click", () => {
