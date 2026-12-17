@@ -24,24 +24,19 @@
 // Default-Kanal 18 -> 868.0 MHz
 #define LORA_FREQ_MHZ   868.0f
 #define LORA_BW_KHZ     125.0f
-#define LORA_SF         12       // max. Reichweite (SF7 -> SF12: +12,5 dB, ~4x); Stick: AT+SF=12
+#define LORA_SF         10       // groesster SF fuer 1 Paket/s (SF11/12 dauern > 1 s); die Bodenstation stellt den Stick passend ein
 #define LORA_CR         5        // 5 = 4/5
 #define LORA_SYNC_WORD  0x12     // private LoRa (SX1262: 0x1424)
 #define LORA_POWER_DBM  14       // DE 868,0-868,6 MHz: max. 25 mW ERP (~14 dBm); RFM95 kann 20 dBm, das ist hier nicht erlaubt
 #define LORA_PREAMBLE   8
 
 // ---------------------------------------------------------------------------
-// Betriebsart
-//   MODE_TX : sendet alle TX_INTERVAL_MS eine Testnachricht
-//   MODE_RX : empfaengt und gibt Bytes als Text + Hex aus
-//             (zum "Abhoeren" des Waveshare-Sticks, um dessen Paketformat
-//              bzw. zusaetzliche Header-Bytes zu sehen)
-// Ueber den seriellen Monitor umschaltbar: 't' = TX, 'r' = RX
+// Sendetakt: ein Datenpaket pro TX_INTERVAL_MS, dazwischen Empfang von Befehlen
 // ---------------------------------------------------------------------------
-#define START_IN_RX_MODE  0
-#define TX_INTERVAL_MS    5000   // SF12: ein Paket (~45 Byte) dauert ~2,3 s -> muss deutlich groesser sein
-// ACHTUNG Duty-Cycle: 868,0-868,6 MHz erlaubt 1 % Sendezeit. SF12 alle 5 s sind ~45 %
-// -> nur fuer kurze Tests/Fluege. Legal waere bei SF12 ein Paket alle ~4 min.
+#define TX_INTERVAL_MS    1000   // SF10: ein Paket dauert 0,4-0,74 s (ohne/mit GPS) -> passt in 1 s
+// Sendezeit pro Paket (Bytes inkl. 4 Byte Header):  SF9 0,3-0,4 s | SF10 0,4-0,74 s | SF11 0,9-1,6 s | SF12 1,6-3 s
+// ACHTUNG Duty-Cycle: 868,0-868,6 MHz erlaubt 1 % Sendezeit. SF10 jede Sekunde sind ~40-74 %
+// -> nur fuer kurze Tests/Fluege.
 
 // Funk-Nachricht (CSV, eine Zeile pro Paket, leere Felder = kein Wert):
 //   Zaehler,ms,Temp_C,Druck_hPa,Feuchte_%,Hoehe_m,Lat,Lon,GPS_Hoehe_m,Sats,Freq_Hz
@@ -64,9 +59,9 @@
 #define TX_HEADER_BYTES   {0x00, 0x00, 0x00, 0x11}
 
 // ---------------------------------------------------------------------------
-// GY-GPS6MV2 (u-blox NEO-6M, UART)
-//   VCC -> 3.3V (oder VIN/5V), GND -> GND
-//   GPS TX -> Pin 0 (RX1), GPS RX -> Pin 1 (TX1)
+// GPS an Serial1: GPS TX -> Pin 0 (RX1), GPS RX -> Pin 1 (TX1)
+//   aktuell: GY-GPS6MV2 (u-blox NEO-6M), 9600 Baud
+//   geplant: SparkFun SAM-M10Q (nur 3,3 V, ab Werk vermutlich 38400 Baud) -> GPS_BAUD dann anpassen
 // ---------------------------------------------------------------------------
 #define GPS_SERIAL  Serial1
 #define GPS_BAUD    9600
@@ -89,14 +84,29 @@
 #define SD_FLUSH_MS  1000   // so oft wird wirklich auf die Karte geschrieben
 
 // ---------------------------------------------------------------------------
-// Ping-Pong-Verbindungsueberwachung
-// Jedes Datenpaket ist ein "Ping"; die Bodenstation antwortet mit "PONG,<Zaehler>".
-// Fehlt der Pong, wird der Buzzer eingeschaltet (bis wieder ein Pong ankommt).
-//   Aktiver Buzzer: + -> PIN_BUZZER, - -> GND
-//   (bei mehr als ~20 mA ueber einen Transistor schalten)
+// Buzzer (aktiv, ueber Transistor Q1): Startton und Bergungspiepser
 // ---------------------------------------------------------------------------
-#define PONG_ENABLED     0      // 1 = Ping-Pong-Test an (Bodenstation mit --pong starten)
-#define PIN_BUZZER       4      // freier Pin; HIGH = Buzzer an
-#define PONG_TIMEOUT_MS  2500   // ab Sendeende auf den Pong warten (Pong selbst braucht bei SF12 ~1,2 s Sendezeit)
-#define PONG_MAX_MISSES  1      // nach so vielen fehlenden Pongs in Folge: Buzzer an
-#define PONG_BEEP_MS     40     // kurzer Quittungston bei jedem Pong (0 = aus)
+#define PIN_BUZZER       4      // HIGH = Buzzer an
+
+// --- Bergungspiepser ---------------------------------------------------------
+// Die CanSat-Regeln der ESA empfehlen ein Bergungssystem (Piepser, Funkbake, GPS), schreiben aber
+// keinen Ton und keinen Takt vor. Hier: nach der Landung laut im Takt piepsen, bis jemand die Dose findet.
+// Erkannt wird die Landung am Luftdruck, bezogen auf den Druck beim Einschalten (unabhaengig vom QNH):
+//   Start    = mehr als RECOVERY_LAUNCH_M ueber dem Einschaltort
+//   Landung  = mindestens RECOVERY_LAUNCH_M unter der Gipfelhoehe UND RECOVERY_STILL_MS lang
+//              innerhalb von +-RECOVERY_STILL_M (ein Drohnen-Schwebeflug in Abwurfhoehe loest nicht aus)
+//   Notfall  = RECOVERY_FAILSAFE_MS nach dem Start piepsen, auch ohne erkannte Landung
+// Von Hand: 'b' im seriellen Monitor, oder per Funk "BEEP=1" / "BEEP=0" von der Bodenstation.
+#define RECOVERY_ENABLED      1
+#define RECOVERY_LAUNCH_M     30.0f      // Hoehe ueber Einschaltort, ab der "gestartet" gilt
+#define RECOVERY_STILL_M      2.0f       // erlaubte Hoehenschwankung am Boden
+#define RECOVERY_STILL_MS     10000      // so lange ruhig = gelandet
+#define RECOVERY_FAILSAFE_MS  (10UL * 60UL * 1000UL)  // spaetestens 10 min nach dem Start piepsen
+#define RECOVERY_BEEP_ON_MS   500        // Piepsmuster: 0,5 s an ...
+#define RECOVERY_BEEP_OFF_MS  1000       // ... 1 s aus (gut zu orten, spart Akku)
+
+// --- Startton ------------------------------------------------------------------
+// Nach dem Einschalten (Ende von setup): ESC-Startton wie bei einer Drohne = alles bereit.
+// Fehlt der Drucksensor oder die SD-Karte, folgen danach 3 lange Toene als Warnung.
+// Sauber nur mit passivem Buzzer; ein aktiver Buzzer (feste Tonhoehe) klingt dabei rau.
+#define STARTUP_SOUND 1
