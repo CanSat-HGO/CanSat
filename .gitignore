@@ -16,3 +16,6 @@ hardware/*.lck
 hardware/drc.rpt
 hardware/~*.lck
 hardware/.history/
+
+# Claude Code (lokale Einstellungen)
+.claude/
