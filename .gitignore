@@ -7,3 +7,12 @@
 .venv/
 data/
 __pycache__/
+
+# KiCad
+hardware/*-backups/
+hardware/*.kicad_prl
+hardware/fp-info-cache
+hardware/*.lck
+hardware/drc.rpt
+hardware/~*.lck
+hardware/.history/
